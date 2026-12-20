@@ -206,12 +206,15 @@ def main():
                 xg_shape = (x_gmi.shape[0], args.patch_size, args.patch_size)
                 y_shape = (y.shape[0], args.patch_size, args.patch_size)
 
+                # Chunk = exactly one full sample; see build_train_h5.py for why
+                # h5py's default chunks=True auto-heuristic is catastrophically
+                # slow for incremental row-at-a-time appends at this patch size.
                 f.create_dataset(
                     "X_gmi",
                     shape=(0, *xg_shape),
                     maxshape=(None, *xg_shape),
                     dtype=np.float32,
-                    chunks=True,
+                    chunks=(1, *xg_shape),
                     compression="lzf",
                 )
                 f.create_dataset(
@@ -219,7 +222,7 @@ def main():
                     shape=(0, *y_shape),
                     maxshape=(None, *y_shape),
                     dtype=np.float32,
-                    chunks=True,
+                    chunks=(1, *y_shape),
                     compression="lzf",
                 )
                 if args.use_static:
@@ -229,7 +232,7 @@ def main():
                         shape=(0, *xs_shape),
                         maxshape=(None, *xs_shape),
                         dtype=np.float32,
-                        chunks=True,
+                        chunks=(1, *xs_shape),
                         compression="lzf",
                     )
 

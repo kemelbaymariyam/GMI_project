@@ -236,12 +236,20 @@ def main():
                 xg_shape = (x_gmi.shape[0], args.patch_size, args.patch_size)
                 y_shape = (y.shape[0], args.patch_size, args.patch_size)
 
+                # Chunk = exactly one full sample. Reads and writes both always
+                # operate on whole-sample rows (never partial-sample slices), so
+                # a chunk spanning multiple rows along the growing axis (h5py's
+                # default chunks=True auto-heuristic) forces a read-decompress-
+                # modify-recompress-write of every chunk shared with not-yet-
+                # written sibling rows on every single append -- fine at 40px
+                # (small chunks) but catastrophically slow at 240px (verified
+                # via py-spy: process was stuck in a single __setitem__ call).
                 f.create_dataset(
                     "X_gmi",
                     shape=(0, *xg_shape),
                     maxshape=(None, *xg_shape),
                     dtype=np.float32,
-                    chunks=True,
+                    chunks=(1, *xg_shape),
                     compression="lzf",
                 )
                 f.create_dataset(
@@ -249,7 +257,7 @@ def main():
                     shape=(0, *y_shape),
                     maxshape=(None, *y_shape),
                     dtype=np.float32,
-                    chunks=True,
+                    chunks=(1, *y_shape),
                     compression="lzf",
                 )
 
@@ -260,7 +268,7 @@ def main():
                         shape=(0, *xs_shape),
                         maxshape=(None, *xs_shape),
                         dtype=np.float32,
-                        chunks=True,
+                        chunks=(1, *xs_shape),
                         compression="lzf",
                     )
 
