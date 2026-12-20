@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Paper-inspired U-Net for GMI gap-filling / reconstruction.
+
+Flexible channels:
+- in_channels = 78  -> GMI only
+- in_channels = 80  -> GMI + FRLAND + FRLANDICE
+- out_channels = 13 -> target GMI channels
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+@dataclass
+class UNetConfig:
+    in_channels: int = 80
+    out_channels: int = 13
+    base_filters: tuple[int, int, int, int] = (8, 16, 32, 64)
+    use_batchnorm: bool = False
+    final_activation: str = "identity"  # identity | sigmoid | tanh
+
+
+class ConvBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, use_batchnorm: bool = False) -> None:
+        super().__init__()
+        layers = [nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, bias=not use_batchnorm)]
+        if use_batchnorm:
+            layers.append(nn.BatchNorm2d(out_ch))
+        layers.append(nn.ReLU(inplace=True))
+
+        layers.append(nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1, bias=not use_batchnorm))
+        if use_batchnorm:
+            layers.append(nn.BatchNorm2d(out_ch))
+        layers.append(nn.ReLU(inplace=True))
+
+        self.block = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class UpBlock(nn.Module):
+    def __init__(self, in_ch: int, skip_ch: int, out_ch: int, use_batchnorm: bool = False) -> None:
+        super().__init__()
+        self.up = nn.ConvTranspose2d(in_ch, out_ch, kernel_size=2, stride=2)
+        self.conv = ConvBlock(out_ch + skip_ch, out_ch, use_batchnorm=use_batchnorm)
+
+    @staticmethod
+    def _match_size(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        _, _, h, w = x.shape
+        _, _, rh, rw = ref.shape
+
+        dh = rh - h
+        dw = rw - w
+
+        if dh > 0 or dw > 0:
+            pad_left = max(dw // 2, 0)
+            pad_right = max(dw - pad_left, 0)
+            pad_top = max(dh // 2, 0)
+            pad_bottom = max(dh - pad_top, 0)
+            x = F.pad(x, (pad_left, pad_right, pad_top, pad_bottom))
+
+        _, _, h, w = x.shape
+        if h > rh:
+            top = (h - rh) // 2
+            x = x[:, :, top:top + rh, :]
+        if w > rw:
+            left = (w - rw) // 2
+            x = x[:, :, :, left:left + rw]
+        return x
+
+    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        x = self.up(x)
+        x = self._match_size(x, skip)
+        x = torch.cat([skip, x], dim=1)
+        return self.conv(x)
+
+
+class UNet(nn.Module):
+    """
+    Paper-inspired U-Net:
+      encoder filters: 8, 16, 32, 64
+      bottleneck: 128
+      decoder: 64, 32, 16, 8
+    """
+    def __init__(
+        self,
+        in_channels: int = 80,
+        out_channels: int = 13,
+        base_filters: tuple[int, int, int, int] = (8, 16, 32, 64),
+        use_batchnorm: bool = False,
+        final_activation: str = "identity",
+    ) -> None:
+        super().__init__()
+        if len(base_filters) != 4:
+            raise ValueError("base_filters must have length 4")
+
+        f1, f2, f3, f4 = base_filters
+        bottleneck_ch = f4 * 2
+
+        self.enc1 = ConvBlock(in_channels, f1, use_batchnorm)
+        self.pool1 = nn.MaxPool2d(2)
+
+        self.enc2 = ConvBlock(f1, f2, use_batchnorm)
+        self.pool2 = nn.MaxPool2d(2)
+
+        self.enc3 = ConvBlock(f2, f3, use_batchnorm)
+        self.pool3 = nn.MaxPool2d(2)
+
+        self.enc4 = ConvBlock(f3, f4, use_batchnorm)
+        self.pool4 = nn.MaxPool2d(2)
+
+        self.bottleneck = ConvBlock(f4, bottleneck_ch, use_batchnorm)
+
+        self.dec4 = UpBlock(bottleneck_ch, f4, f4, use_batchnorm)
+        self.dec3 = UpBlock(f4, f3, f3, use_batchnorm)
+        self.dec2 = UpBlock(f3, f2, f2, use_batchnorm)
+        self.dec1 = UpBlock(f2, f1, f1, use_batchnorm)
+
+        self.out_conv = nn.Conv2d(f1, out_channels, kernel_size=1)
+
+        if final_activation == "identity":
+            self.final_activation = nn.Identity()
+        elif final_activation == "sigmoid":
+            self.final_activation = nn.Sigmoid()
+        elif final_activation == "tanh":
+            self.final_activation = nn.Tanh()
+        else:
+            raise ValueError("final_activation must be identity, sigmoid, or tanh")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        s1 = self.enc1(x)
+        x = self.pool1(s1)
+
+        s2 = self.enc2(x)
+        x = self.pool2(s2)
+
+        s3 = self.enc3(x)
+        x = self.pool3(s3)
+
+        s4 = self.enc4(x)
+        x = self.pool4(s4)
+
+        x = self.bottleneck(x)
+
+        x = self.dec4(x, s4)
+        x = self.dec3(x, s3)
+        x = self.dec2(x, s2)
+        x = self.dec1(x, s1)
+
+        x = self.out_conv(x)
+        return self.final_activation(x)
+
+
+class UNetPaper(nn.Module):
+    """
+    Architecture-faithful reproduction of Jang et al. (2024, Fig. 5): 3 encoder
+    levels (8, 16, 32 filters) each followed by 2x2 max-pooling, then a FOURTH
+    conv stage (64 filters) that IS the bottleneck itself -- no further pooling,
+    no channel-doubling -- with Dropout(0.5) applied there, matching the paper's
+    diagram exactly. Decoder mirrors back up through 3 skip connections (from
+    the 3 pooled levels only; the 64-ch stage has no skip, since it's the
+    bottleneck, not a 4th skipped level).
+
+    This differs from this project's existing `UNet` class, which adds an
+    extra (4th) pooling after the 64-filter level plus a separate, wider
+    (128-channel) bottleneck stage not described in the paper -- verified by
+    directly reading Fig. 5 and Section 3.3 of the source paper. That
+    extra stage roughly doubles the receptive field (140px vs. this class's
+    ~68px, both computed layer-by-layer), which plausibly made this project's
+    own patch-size/receptive-field mismatch worse than the paper's own design
+    would have had.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 80,
+        out_channels: int = 13,
+        base_filters: tuple[int, int, int, int] = (8, 16, 32, 64),
+        use_batchnorm: bool = False,
+        final_activation: str = "identity",
+        dropout: float = 0.5,
+    ) -> None:
+        super().__init__()
+        if len(base_filters) != 4:
+            raise ValueError("base_filters must have length 4 (3 pooled levels + 1 bottleneck level)")
+
+        f1, f2, f3, f4 = base_filters
+
+        self.enc1 = ConvBlock(in_channels, f1, use_batchnorm)
+        self.pool1 = nn.MaxPool2d(2)
+
+        self.enc2 = ConvBlock(f1, f2, use_batchnorm)
+        self.pool2 = nn.MaxPool2d(2)
+
+        self.enc3 = ConvBlock(f2, f3, use_batchnorm)
+        self.pool3 = nn.MaxPool2d(2)
+
+        # This IS the bottleneck (paper's "4th spatial level") -- no pooling
+        # after it, no channel-doubling, just dropout as in Fig. 5.
+        self.bottleneck = ConvBlock(f3, f4, use_batchnorm)
+        self.dropout = nn.Dropout2d(dropout) if dropout > 0 else nn.Identity()
+
+        self.dec3 = UpBlock(f4, f3, f3, use_batchnorm)
+        self.dec2 = UpBlock(f3, f2, f2, use_batchnorm)
+        self.dec1 = UpBlock(f2, f1, f1, use_batchnorm)
+
+        self.out_conv = nn.Conv2d(f1, out_channels, kernel_size=1)
+
+        if final_activation == "identity":
+            self.final_activation = nn.Identity()
+        elif final_activation == "sigmoid":
+            self.final_activation = nn.Sigmoid()
+        elif final_activation == "tanh":
+            self.final_activation = nn.Tanh()
+        else:
+            raise ValueError("final_activation must be identity, sigmoid, or tanh")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        s1 = self.enc1(x)
+        x = self.pool1(s1)
+
+        s2 = self.enc2(x)
+        x = self.pool2(s2)
+
+        s3 = self.enc3(x)
+        x = self.pool3(s3)
+
+        x = self.bottleneck(x)
+        x = self.dropout(x)
+
+        x = self.dec3(x, s3)
+        x = self.dec2(x, s2)
+        x = self.dec1(x, s1)
+
+        x = self.out_conv(x)
+        return self.final_activation(x)
+
+
+class PartialConv2d(nn.Module):
+    """Partial convolution (Liu et al., ECCV 2018). Unlike a plain Conv2d fed a
+    concatenated mask channel, the mask here is propagated and renormalized at
+    *every* layer: each output pixel's convolution is rescaled by how much of
+    its receptive field was actually real (vs. filled/hole), and the mask
+    itself is updated (a pixel becomes "valid" for the next layer as soon as
+    at least one real pixel fell under the kernel). Takes and returns a
+    single-channel mask shared across all feature channels, matching the
+    original paper's formulation.
+    """
+
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3, stride: int = 1,
+                 padding: int = 1, bias: bool = True) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, kernel_size, stride=stride, padding=padding, bias=bias)
+        self.register_buffer("mask_kernel", torch.ones(1, 1, kernel_size, kernel_size))
+        self.slide_winsize = float(kernel_size * kernel_size)
+        self.stride = stride
+        self.padding = padding
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.no_grad():
+            update_mask = F.conv2d(mask, self.mask_kernel, stride=self.stride, padding=self.padding)
+            mask_ratio = self.slide_winsize / (update_mask + 1e-8)
+            update_mask = torch.clamp(update_mask, 0, 1)
+            mask_ratio = mask_ratio * update_mask
+
+        raw_out = self.conv(x * mask)
+        if self.conv.bias is not None:
+            bias = self.conv.bias.view(1, -1, 1, 1)
+            out = (raw_out - bias) * mask_ratio + bias
+            out = out * update_mask
+        else:
+            out = raw_out * mask_ratio
+        return out, update_mask
+
+
+class PartialConvBlock(nn.Module):
+    """Two partial convolutions + ReLU, the partial-conv analog of ConvBlock."""
+
+    def __init__(self, in_ch: int, out_ch: int) -> None:
+        super().__init__()
+        self.pconv1 = PartialConv2d(in_ch, out_ch, kernel_size=3, padding=1)
+        self.relu1 = nn.ReLU(inplace=True)
+        self.pconv2 = PartialConv2d(out_ch, out_ch, kernel_size=3, padding=1)
+        self.relu2 = nn.ReLU(inplace=True)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x, mask = self.pconv1(x, mask)
+        x = self.relu1(x)
+        x, mask = self.pconv2(x, mask)
+        x = self.relu2(x)
+        return x, mask
+
+
+class PartialUpBlock(nn.Module):
+    """Upsample + concat skip (data and mask both), then a PartialConvBlock."""
+
+    def __init__(self, in_ch: int, skip_ch: int, out_ch: int) -> None:
+        super().__init__()
+        self.up = nn.ConvTranspose2d(in_ch, out_ch, kernel_size=2, stride=2)
+        self.conv = PartialConvBlock(out_ch + skip_ch, out_ch)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor,
+                skip_x: torch.Tensor, skip_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.up(x)
+        mask = F.interpolate(mask, size=x.shape[-2:], mode="nearest")
+        x = torch.cat([skip_x, x], dim=1)
+        mask = torch.max(torch.cat([skip_mask, mask], dim=1), dim=1, keepdim=True).values
+        return self.conv(x, mask)
+
+
+class PartialConvUNet(nn.Module):
+    """Same topology as UNet (4 encoder/decoder levels, base_filters, 2x bottleneck
+    width) but built from PartialConv2d instead of Conv2d, so the mask is
+    correctly renormalized and propagated through every layer rather than only
+    given once at the input. Takes the input mask as a separate argument
+    (single channel, 1=observed/0=hole) rather than concatenated to x.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 13,
+        out_channels: int = 13,
+        base_filters: tuple[int, int, int, int] = (8, 16, 32, 64),
+    ) -> None:
+        super().__init__()
+        if len(base_filters) != 4:
+            raise ValueError("base_filters must have length 4")
+        f1, f2, f3, f4 = base_filters
+        bottleneck_ch = f4 * 2
+
+        self.enc1 = PartialConvBlock(in_channels, f1)
+        self.enc2 = PartialConvBlock(f1, f2)
+        self.enc3 = PartialConvBlock(f2, f3)
+        self.enc4 = PartialConvBlock(f3, f4)
+        self.bottleneck = PartialConvBlock(f4, bottleneck_ch)
+
+        self.dec4 = PartialUpBlock(bottleneck_ch, f4, f4)
+        self.dec3 = PartialUpBlock(f4, f3, f3)
+        self.dec2 = PartialUpBlock(f3, f2, f2)
+        self.dec1 = PartialUpBlock(f2, f1, f1)
+
+        self.out_conv = nn.Conv2d(f1, out_channels, kernel_size=1)
+
+    @staticmethod
+    def _pool(x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = F.max_pool2d(x, 2)
+        mask = F.max_pool2d(mask, 2)  # a 2x2 block is "valid" if any pixel in it was
+        return x, mask
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        s1, m1 = self.enc1(x, mask)
+        x, m = self._pool(s1, m1)
+
+        s2, m2 = self.enc2(x, m)
+        x, m = self._pool(s2, m2)
+
+        s3, m3 = self.enc3(x, m)
+        x, m = self._pool(s3, m3)
+
+        s4, m4 = self.enc4(x, m)
+        x, m = self._pool(s4, m4)
+
+        x, m = self.bottleneck(x, m)
+
+        x, m = self.dec4(x, m, s4, m4)
+        x, m = self.dec3(x, m, s3, m3)
+        x, m = self.dec2(x, m, s2, m2)
+        x, m = self.dec1(x, m, s1, m1)
+
+        return self.out_conv(x)
+
+
+class PICLModel(nn.Module):
+    """Physical Indicators-guided CNN-LSTM (Wang et al. 2025, IEEE TGRS).
+    Per-pixel time-series gap-filling: 5 days of [BT, PR, SD, SM, t_d] -> next-day BT.
+    Input: [B, 5, 5] (time, feature). Output: [B] (sigmoid-bounded, scale to real BT outside the model).
+    """
+    def __init__(self, n_features: int = 5, cnn_filters: int = 64, lstm_units: int = 64,
+                 n_lstm_layers: int = 3, kernel_size: int = 3):
+        super().__init__()
+        pad = kernel_size // 2
+        self.conv1 = nn.Conv1d(n_features, cnn_filters, kernel_size, stride=1, padding=pad)
+        self.conv2 = nn.Conv1d(cnn_filters, cnn_filters, kernel_size, stride=1, padding=pad)
+        self.relu = nn.ReLU()
+        self.lstm = nn.LSTM(input_size=cnn_filters, hidden_size=lstm_units,
+                             num_layers=n_lstm_layers, batch_first=True)
+        self.fc = nn.Linear(lstm_units, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        # x: [B, T=5, F=5] -> conv over time axis expects [B, F, T]
+        x = x.transpose(1, 2)
+        x = self.relu(self.conv1(x))
+        x = self.relu(self.conv2(x))
+        x = x.transpose(1, 2)  # [B, T, cnn_filters] for LSTM
+        out, _ = self.lstm(x)
+        last = out[:, -1, :]  # final time step's hidden state
+        y = self.sigmoid(self.fc(last)).squeeze(-1)
+        return y
+
+
+class STAIRTrConvEncoder(nn.Module):
+    """4x (3x3 conv + BN + ReLU) then 1x1 conv, channels in_ch -> ... -> out_ch.
+    Keeps spatial resolution; reduces channel depth only (Zhao et al. 2026, Sec II.D.1)."""
+    def __init__(self, in_channels: int, mid_channels: int = 128, out_channels: int = 8):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, mid_channels, 3, padding=1), nn.BatchNorm2d(mid_channels), nn.ReLU(inplace=True),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1), nn.BatchNorm2d(mid_channels), nn.ReLU(inplace=True),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1), nn.BatchNorm2d(mid_channels), nn.ReLU(inplace=True),
+            nn.Conv2d(mid_channels, mid_channels, 3, padding=1), nn.BatchNorm2d(mid_channels), nn.ReLU(inplace=True),
+            nn.Conv2d(mid_channels, out_channels, 1),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class STAIRTrBlock(nn.Module):
+    """One decoupled spatio-temporal transformer block: temporal MSA (across the L
+    temporal instances, same spatial token) then spatial MSA (across all spatial
+    tokens, same temporal instance), each with residual + LN + FFN (Zhao et al. 2026,
+    Sec II.D.2)."""
+    def __init__(self, d_model: int, n_heads: int, ffn_dim: int):
+        super().__init__()
+        self.ln_t1 = nn.LayerNorm(d_model)
+        self.temporal_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.ln_t2 = nn.LayerNorm(d_model)
+        self.ffn_t = nn.Sequential(nn.Linear(d_model, ffn_dim), nn.GELU(), nn.Linear(ffn_dim, d_model))
+
+        self.ln_s1 = nn.LayerNorm(d_model)
+        self.spatial_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.ln_s2 = nn.LayerNorm(d_model)
+        self.ffn_s = nn.Sequential(nn.Linear(d_model, ffn_dim), nn.GELU(), nn.Linear(ffn_dim, d_model))
+
+    def forward(self, x):
+        # x: [B, L, N, D]  (batch, temporal instances, spatial tokens, dim)
+        B, L, N, D = x.shape
+
+        # temporal self-attention: attend across L, independently per spatial token
+        xt = x.permute(0, 2, 1, 3).reshape(B * N, L, D)   # [B*N, L, D]
+        h = self.ln_t1(xt)
+        a, _ = self.temporal_attn(h, h, h)
+        xt = xt + a
+        xt = xt + self.ffn_t(self.ln_t2(xt))
+        x = xt.reshape(B, N, L, D).permute(0, 2, 1, 3)    # back to [B, L, N, D]
+
+        # spatial self-attention: attend across N, independently per temporal instance
+        xs = x.reshape(B * L, N, D)                        # [B*L, N, D]
+        h = self.ln_s1(xs)
+        a, _ = self.spatial_attn(h, h, h)
+        xs = xs + a
+        xs = xs + self.ffn_s(self.ln_s2(xs))
+        x = xs.reshape(B, L, N, D)
+        return x
+
+
+class STAIRTr(nn.Module):
+    """Adapted from Zhao et al. 2026 (STAIR-Tr): conv encoder -> decoupled
+    spatio-temporal transformer -> conv decoder, for gap-filling a target day
+    using L-1 real reference days from other dates (here: t-2,t-1,t+1,t+2).
+
+    Adaptations from the paper, done deliberately (not oversights):
+    - joint multi-channel model (in_channels/out_channels = 13) instead of one
+      model per spectral band, for consistency with our other configs.
+    - L=5 temporal instances (1 target + 4 real references), not padded to 7,
+      since we have exactly 4 real neighboring days, not 6.
+    - Tanh output, so the target is scaled to roughly [-1,1] (percentile-based),
+      mirroring PICL's sigmoid/[0,1] scaling choice for the same reason.
+    """
+    def __init__(self, in_channels: int = 13, out_channels: int = 13, n_temporal: int = 5,
+                 patch_size: int = 16, img_size: int = 160, enc_channels: int = 8,
+                 d_model: int = 128, n_heads: int = 8, ffn_dim: int = 512, n_blocks: int = 6):
+        super().__init__()
+        self.n_temporal = n_temporal
+        self.patch_size = patch_size
+        self.n_patches_side = img_size // patch_size
+        self.n_patches = self.n_patches_side ** 2
+
+        self.encoder = STAIRTrConvEncoder(in_channels, out_channels=enc_channels)
+        self.patch_embed = nn.Conv2d(enc_channels, d_model, kernel_size=patch_size, stride=patch_size)
+        self.patch_unembed = nn.ConvTranspose2d(d_model, enc_channels, kernel_size=patch_size, stride=patch_size)
+
+        self.temporal_embed = nn.Parameter(torch.zeros(1, n_temporal, 1, d_model))
+        self.pos_embed = nn.Parameter(torch.zeros(1, 1, self.n_patches, d_model))
+        nn.init.trunc_normal_(self.temporal_embed, std=0.02)
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+        self.blocks = nn.ModuleList([STAIRTrBlock(d_model, n_heads, ffn_dim) for _ in range(n_blocks)])
+        self.decoder = nn.Sequential(
+            nn.Conv2d(enc_channels, enc_channels, 3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv2d(enc_channels, out_channels, 3, padding=1),
+        )
+        self.out_act = nn.Tanh()
+
+    def forward(self, x):
+        # x: [B, L, C, H, W] -- L=n_temporal, index 0 = target day (masked/dummy-filled)
+        B, L, C, H, W = x.shape
+        feat = self.encoder(x.reshape(B * L, C, H, W))              # [B*L, enc_ch, H, W]
+        tok = self.patch_embed(feat)                                 # [B*L, D, H/p, W/p]
+        D = tok.shape[1]
+        tok = tok.flatten(2).transpose(1, 2).reshape(B, L, self.n_patches, D)  # [B,L,N,D]
+
+        tok = tok + self.temporal_embed + self.pos_embed
+        for blk in self.blocks:
+            tok = blk(tok)
+
+        target_tok = tok[:, 0]                                       # [B, N, D] -- the target day's tokens
+        target_tok = target_tok.transpose(1, 2).reshape(B, D, self.n_patches_side, self.n_patches_side)
+        feat_out = self.patch_unembed(target_tok)                    # [B, enc_ch, H, W]
+        out = self.decoder(feat_out)
+        return self.out_act(out)
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+if __name__ == "__main__":
+    cfg = UNetConfig(in_channels=80, out_channels=13)
+    model = UNet(
+        in_channels=cfg.in_channels,
+        out_channels=cfg.out_channels,
+        base_filters=cfg.base_filters,
+        use_batchnorm=cfg.use_batchnorm,
+        final_activation=cfg.final_activation,
+    )
+    x = torch.randn(2, cfg.in_channels, 40, 40)
+    y = model(x)
+    print("Input shape :", tuple(x.shape))
+    print("Output shape:", tuple(y.shape))
+    print("Trainable params:", count_parameters(model))
